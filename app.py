@@ -433,7 +433,7 @@ with tab_rev:
         fig = go.Figure(go.Scatter(x=gs * 100, y=werte, mode="lines", line=dict(color=FARBEN["methode"], width=2.5),
                                    hovertemplate="Wachstum %{x:.0f} %<br>Wert %{y:,.2f} " + w + "<extra></extra>"))
         fig.add_hline(y=f.kurs, line_dash="dash", line_color=FARBEN["ink"], annotation_text=f"Kurs {zahl(f.kurs)}",
-                      annotation_position="top left")
+                      annotation_position="top right")
         ig = r.get("implizites_wachstum")
         if ig is not None and -0.05 <= ig <= 0.40:
             fig.add_trace(go.Scatter(

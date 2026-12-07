@@ -280,7 +280,7 @@ def _feld(label: str, wert: str, w: str = "", hinweis: str = "", marke: str = ""
 
 def zahlen_html(f, e, sicherheitsmarge: float) -> str:
     w = f.waehrung
-    spanne = f"{kurz(e.low)}–{kurz(e.high)}" if e.low and e.high else "–"
+    spanne = f"{zahl(e.low, 0)}–{zahl(e.high, 0)}" if e.low and e.high else "–"
     return ('<div class="ab-zahlen">'
             + _feld("Kurs", kurz(f.kurs), w, "aktuell", "kurs")
             + _feld("Fairer Wert", kurz(e.fair_value), w, "gewichtet aus allen Methoden", "fv")
@@ -401,7 +401,7 @@ def liste_html(punkte: list) -> str:
 # ----------------------------------------------------------------------------
 def stil(fig, hoehe: int, x_titel: str = "", y_titel: str = "") -> None:
     """Einheitliches, zurückhaltendes Aussehen für alle Plotly-Diagramme."""
-    achse = dict(gridcolor=FARBEN["gitter"], zeroline=False, showline=False,
+    achse = dict(gridcolor=FARBEN["gitter"], zeroline=False, showline=False, automargin=True,
                  tickfont=dict(color=FARBEN["muted"], size=12), title=dict(text=x_titel, font=dict(size=12, color=FARBEN["muted"])))
     fig.update_layout(
         height=hoehe, separators=",.", showlegend=False,

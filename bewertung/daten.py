@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import importlib
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 import pandas as pd
 
 MIO = 1e6
+INFO_VERSUCHE = 3      # Yahoo sperrt Cloud-Server zeitweise – Stammdaten werden deshalb mehrmals angefragt
+INFO_PAUSE = 1.5       # Sekunden; wächst mit jedem Versuch
 
 # Mögliche Zeilennamen in yfinance (erste vorhandene wird genommen)
 ZEILEN = {
@@ -119,6 +122,7 @@ class Firmendaten:
     # Datenqualität
     fehlend: list = field(default_factory=list)
     hinweise: list = field(default_factory=list)
+    unvollstaendig: bool = False   # True, wenn Yahoo keine Stammdaten (Name, Branche, Beta …) geliefert hat
 
     # ---- abgeleitete Größen ----
     @property
@@ -289,6 +293,31 @@ def _letzter_kurs(yf, symbol: str) -> Optional[float]:
     return None
 
 
+def _info_laden(tk) -> dict:
+    """Stammdaten mit Wiederholung: Yahoo antwortet bei Überlast oft mit leeren Daten oder „Too Many Requests“."""
+    for versuch in range(INFO_VERSUCHE):
+        info = _sicher(lambda: tk.info, {}) or {}
+        if info.get("longName") or info.get("shortName") or info.get("currentPrice") or info.get("regularMarketPrice"):
+            return info
+        if versuch < INFO_VERSUCHE - 1:
+            time.sleep(INFO_PAUSE * (versuch + 1))
+    return {}
+
+
+def _fast_info(tk) -> dict:
+    """Ersatz über einen anderen Yahoo-Endpunkt: nur Kurs, Währung, Börsenwert und Aktienanzahl."""
+    fi = _sicher(lambda: tk.fast_info)
+    if fi is None:
+        return {}
+    out = {}
+    for attr, ziel in (("last_price", "currentPrice"), ("currency", "currency"), ("market_cap", "marketCap"),
+                       ("shares", "sharesOutstanding")):
+        v = _sicher(lambda: getattr(fi, attr))
+        if v is not None and not (isinstance(v, float) and math.isnan(v)):
+            out[ziel] = v
+    return out
+
+
 # ----------------------------------------------------------------------------
 # Laden
 # ----------------------------------------------------------------------------
@@ -297,8 +326,16 @@ def lade_firma(ticker: str, ltm: bool = True, yf_modul=None) -> Firmendaten:
     yf = yf_modul or importlib.import_module("yfinance")
     ticker = ticker.strip().upper()
     tk = yf.Ticker(ticker)
-    info = _sicher(lambda: tk.info, {}) or {}
+    info = _info_laden(tk)
     f = Firmendaten(ticker=ticker)
+    if not info:
+        info = _fast_info(tk)
+        if info:
+            f.unvollstaendig = True
+            f.hinweise.append("Yahoo Finance hat gerade keine Stammdaten geliefert (Name, Branche, Beta, "
+                              "Analystenschätzungen), vermutlich wegen einer vorübergehenden Sperre. Kurs und "
+                              "Abschlüsse sind geladen, der Unternehmenstyp ist aber nur geraten. Lade die Aktie in "
+                              "ein, zwei Minuten neu.")
     f.name = info.get("longName") or info.get("shortName") or ticker
     f.sektor = info.get("sector") or ""
     f.branche = info.get("industry") or ""

@@ -106,6 +106,7 @@ def lade_peer_multiples(tickers: list, yf_modul=None) -> pd.DataFrame:
     if not tickers:
         return pd.DataFrame(columns=["Ticker", "Name", "Börsenwert (Mrd.)", "Währung", "EV/Umsatz",
                                      "EV/EBITDA", "KGV", "KGV erw.", "KBV", "Status"])
-    with ThreadPoolExecutor(max_workers=min(8, len(tickers))) as ex:
+    # Wenige parallele Abfragen: Yahoo sperrt sonst schneller.
+    with ThreadPoolExecutor(max_workers=min(3, len(tickers))) as ex:
         zeilen = list(ex.map(lambda t: _eine_peer(yf, t), tickers))
     return pd.DataFrame(zeilen)

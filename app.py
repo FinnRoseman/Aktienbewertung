@@ -75,13 +75,13 @@ def beispiel_gewaehlt():
 # ============================================================================
 st.session_state.setdefault("ticker_feld", "")
 with st.form("suche", border=False):
-    c = st.columns([2.3, 3.2, 2.2, 1.3], vertical_alignment="bottom")
+    c = st.columns([2.2, 3.0, 2.3, 1.3], vertical_alignment="bottom")
     with c[0]:
         html(d.MARKE)
     eingabe = c[1].text_input("Ticker wie bei Yahoo Finance", key="ticker_feld",
                               placeholder="z. B. AAPL, SIE.DE, NOVO-B.CO")
-    ltm = c[2].toggle("Letzte 12 Monate (LTM)", value=True, key="ltm_feld",
-                      help="Aus: Werte des letzten Geschäftsjahres statt der letzten vier Quartale.")
+    ltm = c[2].toggle("Letzte 12 Monate", value=True, key="ltm_feld",
+                      help="An: letzte vier Quartale (LTM). Aus: letztes Geschäftsjahr.")
     abgeschickt = c[3].form_submit_button("Bewerten", type="primary")
 los = abgeschickt or st.session_state.pop("auto_los", False)
 
@@ -98,6 +98,8 @@ if los and eingabe.strip():
         alt = st.session_state.get("firma")
         st.error(f"Daten für „{t}“ konnten nicht geladen werden: {text}"
                  + (f" Angezeigt wird weiter {alt.name}." if alt is not None else ""))
+    if firma is not None and firma.unvollstaendig:
+        firma_laden.clear()  # unvollständige Daten nicht zwischenspeichern, damit „Bewerten“ neu lädt
     if firma is not None:
         zuruecksetzen()
         typ0 = klassifiziere(firma)
@@ -286,6 +288,10 @@ e = bewerte(f, ann, kk, typ, peers_ok, gewichte=gewichte, multiple_gewichte=mult
 # Kopf: Urteil, Kennzahlen, Skala, Methodenmix und Reverse DCF auf einen Blick
 # ============================================================================
 with kopf:
+    if f.unvollstaendig:
+        st.warning("Yahoo Finance hat gerade keine Stammdaten geliefert (Name, Branche, Beta, Analystenschätzungen). "
+                   "Kurs und Abschlüsse sind geladen, der Unternehmenstyp ist aber nur geraten. "
+                   "Klick in ein, zwei Minuten noch einmal auf „Bewerten“.")
     html(d.kopf_html(f, e, ann.sicherheitsmarge))
     html(d.felder_html(
         d.methodenmix_html(e, GEWICHTE[typ], gewichte, typ != typ_erkannt, w),

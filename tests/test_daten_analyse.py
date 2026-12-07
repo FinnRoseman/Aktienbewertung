@@ -1,4 +1,6 @@
 """Datenaufbereitung, Typ-Erkennung und Gesamtbewertung mit nachgebildeten yfinance-Daten."""
+import types
+
 import pytest
 
 import fake_yf
@@ -60,3 +62,28 @@ def test_waehrungsumrechnung():
 def test_unbekannter_ticker():
     with pytest.raises(ValueError):
         lade_firma("GIBTSNICHT", yf_modul=fake_yf)
+
+
+class _GesperrterTicker(fake_yf.Ticker):
+    """Simuliert eine Yahoo-Sperre: info schlägt fehl, fast_info liefert Kurs und Aktien."""
+    aufrufe = 0
+
+    @property
+    def info(self):
+        _GesperrterTicker.aufrufe += 1
+        raise RuntimeError("Too Many Requests")
+
+    @property
+    def fast_info(self):
+        return types.SimpleNamespace(last_price=200.0, currency="USD", market_cap=3_000_000_000_000.0,
+                                     shares=15_000_000_000.0)
+
+
+def test_yahoo_sperre_mit_ersatzdaten(monkeypatch):
+    modul = types.SimpleNamespace(Ticker=_GesperrterTicker)
+    _GesperrterTicker.aufrufe = 0
+    f = lade_firma("AAPL", yf_modul=modul)
+    assert _GesperrterTicker.aufrufe == 3  # drei Versuche
+    assert f.unvollstaendig and f.kurs == 200.0
+    assert f.aktien == pytest.approx(15_000.0)
+    assert any("Stammdaten" in h for h in f.hinweise)

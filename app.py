@@ -1,0 +1,464 @@
+"""Aktienbewertung – Fair Value je Aktie aus Sicht eines Aktionärs.
+
+Start lokal:  streamlit run app.py
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from bewertung.analyse import FINANZ_MULTIPLE_GEWICHTE, NAMEN, STANDARD_MULTIPLE_GEWICHTE, bewerte
+from bewertung.auswahl import GEWICHTE, TYPEN, Annahmen, Kapitalkosten, klassifiziere, standard_annahmen
+from bewertung.daten import lade_firma
+from bewertung.modelle import JAHRE, MULTIPLES, Prognose, _zweistufig
+from bewertung.peers import lade_peer_multiples, peer_vorschlag
+
+st.set_page_config(page_title="Aktienbewertung – Fair Value", page_icon="📈", layout="wide")
+
+
+# ============================================================================
+# Formatierung (deutsche Schreibweise)
+# ============================================================================
+def zahl(x, d: int = 2) -> str:
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return "–"
+    return f"{x:,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def geld(x, w: str, d: int = 2) -> str:
+    return "–" if x is None else f"{zahl(x, d)} {w}"
+
+
+def pct(x, d: int = 1) -> str:
+    return "–" if x is None else f"{zahl(x * 100, d)} %"
+
+
+def jahreslabels(f) -> list:
+    if f.basis.startswith("GJ "):
+        try:
+            j0 = int(f.basis[3:7])
+            return [f"{j0 + i}e" for i in range(1, JAHRE + 1)]
+        except ValueError:
+            pass
+    return [f"Jahr {i}" for i in range(1, JAHRE + 1)]
+
+
+# ============================================================================
+# Daten laden (zwischengespeichert für eine Stunde)
+# ============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def firma_laden(ticker: str, ltm: bool):
+    return lade_firma(ticker, ltm)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def peers_laden(tickers: tuple):
+    return lade_peer_multiples(list(tickers))
+
+
+PRAEFIXE = ("a_", "w_", "mw_")
+
+
+def zuruecksetzen():
+    for k in list(st.session_state.keys()):
+        if k.startswith(PRAEFIXE):
+            del st.session_state[k]
+
+
+# ============================================================================
+# Seitenleiste
+# ============================================================================
+with st.sidebar:
+    st.header("📈 Aktie bewerten")
+    with st.form("suche"):
+        eingabe = st.text_input("Ticker (wie bei Yahoo Finance)", value=st.session_state.get("ticker", "AAPL"))
+        ltm = st.checkbox("Letzte 12 Monate (LTM) nutzen, wenn verfügbar", value=True)
+        los = st.form_submit_button("Bewerten", type="primary")
+    st.caption("Beispiele: AAPL (Apple) · MSFT · SIE.DE (Siemens) · NOVO-B.CO (Novo Nordisk) · KO (Coca-Cola) · "
+               "DTE.DE (Telekom) · ALV.DE (Allianz) · 8001.T (Itochu)")
+    st.divider()
+    st.caption("Daten: Yahoo Finance über yfinance (inoffiziell, ohne Gewähr). Das Ergebnis ist eine modellbasierte "
+               "Einschätzung und keine Anlageberatung.")
+
+if los and eingabe.strip():
+    t = eingabe.strip().upper()
+    try:
+        with st.spinner(f"Lade Daten für {t} …"):
+            firma = firma_laden(t, ltm)
+    except Exception as fehler:  # Netzwerk, unbekannter Ticker, Rate-Limit
+        text = str(fehler)
+        if "Too Many Requests" in text or "Rate" in type(fehler).__name__:
+            text = "Yahoo Finance hat zu viele Anfragen gemeldet – bitte in ein paar Minuten erneut versuchen."
+        st.error(f"Daten für „{t}“ konnten nicht geladen werden: {text}")
+        st.stop()
+    zuruecksetzen()
+    typ0 = klassifiziere(firma)
+    ann0, kk0, notizen0 = standard_annahmen(firma, typ0)
+    st.session_state.update(ticker=t, firma=firma, typ_erkannt=typ0, ann0=ann0, kk0=kk0, notizen=notizen0,
+                            peer_text=", ".join(peer_vorschlag(firma)))
+
+if "firma" not in st.session_state:
+    st.title("Aktienbewertung – Fair Value je Aktie")
+    st.markdown(
+        "Gib links einen Ticker ein und klicke auf **Bewerten**. Das Tool\n\n"
+        "1. lädt Kurs, GuV, Bilanz und Kapitalflussrechnung,\n"
+        "2. erkennt den Unternehmenstyp und wählt die passenden Methoden (DCF mit FCFF und FCFE, "
+        "Dividendenmodell, Residual Income, Multiples),\n"
+        "3. leitet Annahmen aus Historie und Analystenkonsens ab – alle Annahmen kannst du anpassen,\n"
+        "4. fasst alles zu einem gewichteten fairen Wert mit Kaufgrenze und Reverse DCF zusammen.\n\n"
+        "Bewertet wird aus Sicht eines Aktionärs: ohne Kontrollprämie und ohne Synergien.")
+    st.stop()
+
+f = st.session_state.firma
+ann0: Annahmen = st.session_state.ann0
+kk0: Kapitalkosten = st.session_state.kk0
+typ_erkannt = st.session_state.typ_erkannt
+w = f.waehrung
+labels = jahreslabels(f)
+
+st.title(f"{f.name} ({f.ticker})")
+st.caption(" · ".join(x for x in [f.sektor, f.branche, f.land, f"Kurs {geld(f.kurs, w)}",
+                                  f"Börsenwert {zahl(f.marktkap * f.fx / 1000, 1)} Mrd. {w}",
+                                  f"Basis: {f.basis}"] if x))
+
+tab_erg, tab_ann, tab_det, tab_rev, tab_peer, tab_dat = st.tabs(
+    ["Ergebnis", "Annahmen", "Methoden im Detail", "Reverse DCF", "Peers", "Daten"])
+
+# ============================================================================
+# Peers (wird zuerst ausgeführt, weil die Multiples-Bewertung sie braucht)
+# ============================================================================
+typ = st.session_state.get("a_typ", typ_erkannt)
+with tab_peer:
+    st.subheader("Vergleichsunternehmen (Trading Comps)")
+    st.markdown("Vorschlag nach Branche. Passe die Liste an (Yahoo-Ticker, durch Komma getrennt). "
+                "Die Multiples sind Verhältniszahlen – die Währung der Peers spielt deshalb keine Rolle.")
+    peer_text = st.text_input("Peer-Ticker", key="peer_text")
+    tickers = tuple(dict.fromkeys(x.strip().upper() for x in peer_text.split(",") if x.strip()))
+    with st.spinner("Lade Peer-Daten …"):
+        peers_df = peers_laden(tickers) if tickers else pd.DataFrame()
+    peers_ok = peers_df[peers_df["Status"] == "ok"] if len(peers_df) else peers_df
+    if len(peers_df):
+        anzeige = peers_df.copy()
+        for c in ["Börsenwert (Mrd.)", "EV/Umsatz", "EV/EBITDA", "KGV", "KGV erw.", "KBV"]:
+            anzeige[c] = anzeige[c].map(lambda v: zahl(v, 1))
+        st.dataframe(anzeige, hide_index=True)
+        if len(peers_ok) < len(peers_df):
+            st.warning("Für einige Ticker gab es keine Daten – sie werden ignoriert.")
+    else:
+        st.info("Keine Peers eingetragen – die Multiples-Bewertung entfällt.")
+
+    st.markdown("**Gewichte der Multiples** (relativ; 0 = nicht verwenden)")
+    standard_mg = FINANZ_MULTIPLE_GEWICHTE if typ == "finanz" else STANDARD_MULTIPLE_GEWICHTE
+    if typ != "finanz" and (f.ebitda is None or f.ebitda <= 0):
+        standard_mg = dict(standard_mg, ev_umsatz=1.0)
+    spalten = st.columns(len(MULTIPLES))
+    mult_gewichte = {}
+    for sp, (k, (name, _, _)) in zip(spalten, MULTIPLES.items()):
+        mult_gewichte[k] = sp.number_input(name, min_value=0.0, max_value=5.0, step=1.0,
+                                           value=float(standard_mg.get(k, 0.0)), key=f"mw_{typ}_{k}")
+
+# ============================================================================
+# Annahmen
+# ============================================================================
+with tab_ann:
+    oben1, oben2 = st.columns([3, 1])
+    oben1.markdown("Alle Annahmen sind aus Historie und Analystenkonsens vorbelegt. Änderungen wirken sofort.")
+    if oben2.button("Auf Standardwerte zurücksetzen"):
+        zuruecksetzen()
+        st.rerun()
+
+    st.subheader("1. Unternehmenstyp und Gewichtung der Methoden")
+    typ_liste = list(TYPEN)
+    typ = st.selectbox("Unternehmenstyp", typ_liste, index=typ_liste.index(typ_erkannt),
+                       format_func=lambda k: TYPEN[k][0] + (" (erkannt)" if k == typ_erkannt else ""), key="a_typ")
+    st.caption(TYPEN[typ][1])
+    sp = st.columns(len(NAMEN))
+    gewichte = {}
+    for s, (k, name) in zip(sp, NAMEN.items()):
+        gewichte[k] = s.number_input(name, min_value=0, max_value=100, step=5, value=int(GEWICHTE[typ][k]),
+                                     key=f"w_{typ}_{k}")
+
+    st.subheader("2. Kapitalkosten")
+    c = st.columns(6)
+    rf = c[0].number_input("Risikoloser Zins (%)", value=round(kk0.rf * 100, 2), step=0.1, key="a_rf",
+                           help=f.risikoloser_zins_quelle) / 100
+    mrp = c[1].number_input("Marktrisikoprämie (%)", value=round(kk0.mrp * 100, 2), step=0.25, key="a_mrp") / 100
+    beta = c[2].number_input("Beta", value=round(kk0.beta, 2), step=0.05, key="a_beta",
+                             help="Aus Yahoo Finance, auf 0,5–2,0 begrenzt.")
+    zuschlag = c[3].number_input("Zuschlag (%)", value=0.0, step=0.25, key="a_zuschlag",
+                                 help="Optional: Länder- oder Small-Cap-Zuschlag.") / 100
+    spread = c[4].number_input("FK-Aufschlag auf Zins (%)", value=round(kk0.kd_spread * 100, 2), step=0.25,
+                               key="a_spread") / 100
+    steuer_kk = c[5].number_input("Steuersatz (%)", value=round(kk0.steuersatz * 100, 1), step=1.0,
+                                  key="a_steuer_kk") / 100
+    kk = Kapitalkosten(rf=rf, mrp=mrp, beta=beta, zuschlag=zuschlag, kd_spread=spread, steuersatz=steuer_kk,
+                       fremdkapital=kk0.fremdkapital, eigenkapital=kk0.eigenkapital)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Eigenkapitalkosten (ke)", pct(kk.ke, 2))
+    m2.metric("WACC", pct(kk.wacc, 2))
+    m3.metric("Fremdkapitalquote (Marktwerte)", pct(kk.fk_quote, 1))
+
+    st.subheader("3. Prognose der nächsten fünf Jahre (in %)")
+    p0 = ann0.prognose
+    ist = {
+        "Umsatzwachstum": f.umsatz_cagr,
+        "EBITDA-Marge": (f.ebitda / f.umsatz) if f.ebitda is not None and f.umsatz else None,
+        "Abschreibungen (% vom Umsatz)": (f.abschreibungen / f.umsatz) if f.umsatz else None,
+        "Capex (% vom Umsatz)": (f.capex / f.umsatz) if f.umsatz else None,
+        "Net Working Capital (% vom Umsatz)": (f.nwc / f.umsatz) if f.umsatz else None,
+        "Steuersatz": f.steuerquote,
+    }
+    reihen = [p0.wachstum, p0.ebitda_marge, p0.abschreibung_quote, p0.capex_quote, p0.nwc_quote, p0.steuersatz]
+    prog_df = pd.DataFrame([[None if v is None else round(v * 100, 2) for v in [ist[k]]] +
+                            [round(x * 100, 2) for x in r] for k, r in zip(ist, reihen)],
+                           index=list(ist), columns=["Ist"] + labels)
+    spalten_cfg = {s: st.column_config.NumberColumn(s, format="%.2f %%") for s in prog_df.columns}
+    prog_edit = st.data_editor(prog_df, key="a_prog", disabled=["Ist"], column_config=spalten_cfg)
+    st.caption("„Ist“ = Basisjahr (beim Umsatzwachstum: Durchschnitt der verfügbaren Jahre). "
+               "Im letzten Jahr sollte Capex mindestens den Abschreibungen entsprechen, sonst ist der Endwert zu hoch.")
+
+    def zeile(i):
+        werte = pd.to_numeric(prog_edit.iloc[i, 1:], errors="coerce").tolist()
+        return [float(v) / 100 if pd.notna(v) else float(r_) for v, r_ in zip(werte, reihen[i])]
+
+    prognose = Prognose(wachstum=zeile(0), ebitda_marge=zeile(1), abschreibung_quote=zeile(2), capex_quote=zeile(3),
+                        nwc_quote=zeile(4), steuersatz=zeile(5), zins=p0.zins, nettokredit=None,
+                        minderheiten_quote=p0.minderheiten_quote)
+
+    st.subheader("4. Endwert und Bewertungsdetails")
+    c = st.columns(4)
+    g = c[0].number_input("Ewiges Wachstum ab Jahr 6 (%)", value=round(ann0.g * 100, 2), step=0.25, key="a_g") / 100
+    methode = c[1].radio("Endwert im DCF", ["Ewige Rente", "Exit-Multiple"], key="a_endwert")
+    peer_ev_ebitda = pd.to_numeric(peers_ok.get("EV/EBITDA"), errors="coerce").median() if len(peers_ok) else None
+    exit_standard = float(round(peer_ev_ebitda, 1)) if peer_ev_ebitda and not np.isnan(peer_ev_ebitda) else 12.0
+    exit_m = c[2].number_input("Exit-Multiple EV/EBITDA", value=exit_standard, step=0.5, key="a_exit",
+                               help="Vorbelegt mit dem Median der Peers.")
+    mid = c[3].checkbox("Mid-Year-Konvention", value=True, key="a_mid")
+
+    c = st.columns(4)
+    total = c[0].checkbox("DDM mit Aktienrückkäufen (Total Payout)", value=ann0.ddm_total_payout, key="a_total")
+    ddm_g = c[1].number_input("DDM: ewiges Wachstum (%)", value=round(ann0.ddm_g * 100, 2), step=0.25, key="a_ddm_g") / 100
+    rim_g = c[2].number_input("Residual Income: ewiges Wachstum (%)", value=round(ann0.rim_g * 100, 2), step=0.25,
+                              key="a_rim_g") / 100
+    mos = c[3].slider("Sicherheitsmarge (%)", 0, 50, int(round(ann0.sicherheitsmarge * 100)), key="a_mos") / 100
+
+    zusatz_df = pd.DataFrame([[round(x * 100, 2) for x in ann0.ddm_wachstum],
+                              [round(x * 100, 2) for x in ann0.rim_roe],
+                              [round(x * 100, 2) for x in ann0.rim_ausschuettung]],
+                             index=["Wachstum der Ausschüttung (DDM)", "Eigenkapitalrendite ROE (Residual Income)",
+                                    "Ausschüttungsquote inkl. Rückkäufe (Residual Income)"], columns=labels)
+    zusatz_edit = st.data_editor(zusatz_df, key="a_zusatz",
+                                 column_config={s: st.column_config.NumberColumn(s, format="%.2f %%") for s in labels})
+
+    st.subheader("5. Reverse DCF")
+    c = st.columns(2)
+    fcfe_std = float(round(ann0.fcfe_reverse, 0)) if ann0.fcfe_reverse is not None else 0.0
+    fcfe_rev = c[0].number_input(f"Normalisierter FCFE (Mio. {f.fin_waehrung})", value=fcfe_std, step=100.0,
+                                 key="a_fcfe_rev",
+                                 help="Standard: operativer Cashflow − Capex − aktienbasierte Vergütung "
+                                      "(Schuldenaufnahme/-tilgung herausgerechnet). Bei Banken: Nettoergebnis.")
+    jahre_rev = c[1].slider("Dauer der Wachstumsphase (Jahre)", 5, 15, ann0.reverse_jahre, key="a_jahre_rev")
+
+    with st.expander("So wurden die Standardannahmen abgeleitet"):
+        for n in st.session_state.notizen:
+            st.markdown(f"- {n}")
+
+
+
+def zusatz_zeile(i: int, standard: list) -> list:
+    werte = pd.to_numeric(zusatz_edit.iloc[i], errors="coerce").tolist()
+    return [float(v) / 100 if pd.notna(v) else float(s_) for v, s_ in zip(werte, standard)]
+
+
+ann = Annahmen(
+    prognose=prognose, g=g, mid_year=mid, endwert_methode="exit" if methode == "Exit-Multiple" else "gordon",
+    exit_multiple=exit_m, ddm_total_payout=total,
+    ddm_wachstum=zusatz_zeile(0, ann0.ddm_wachstum), ddm_g=ddm_g,
+    rim_roe=zusatz_zeile(1, ann0.rim_roe),
+    rim_ausschuettung=zusatz_zeile(2, ann0.rim_ausschuettung), rim_g=rim_g,
+    sicherheitsmarge=mos, fcfe_reverse=fcfe_rev, reverse_jahre=jahre_rev)
+
+e = bewerte(f, ann, kk, typ, peers_ok, gewichte=gewichte, multiple_gewichte=mult_gewichte)
+
+# ============================================================================
+# Ergebnis
+# ============================================================================
+with tab_erg:
+    box = {2: st.success, 1: st.success, 0: st.warning, -1: st.error, -2: st.error}[e.urteil_stufe]
+    box(f"### {e.urteil}")
+    c = st.columns(4)
+    c[0].metric("Aktueller Kurs", geld(f.kurs, w))
+    c[1].metric("Fairer Wert (gewichtet)", geld(e.fair_value, w),
+                delta=None if e.upside is None else pct(e.upside), delta_color="normal")
+    c[2].metric(f"Kaufgrenze ({pct(ann.sicherheitsmarge, 0)} Sicherheitsmarge)", geld(e.kaufgrenze, w))
+    c[3].metric("Spanne fairer Wert", f"{zahl(e.low)} – {zahl(e.high)} {w}" if e.low else "–")
+
+    st.markdown("#### Begründung")
+    for b in e.begruendung:
+        st.markdown(f"- {b}")
+
+    # Football Field
+    zeilen = [m for m in e.methoden if m.base is not None and m.base > 0]
+    if zeilen:
+        fig = go.Figure()
+        for m in zeilen:
+            aktiv = m.gewicht > 0
+            breite = max((m.high or m.base) - (m.low or m.base), m.base * 0.004)
+            fig.add_trace(go.Bar(
+                y=[m.name], x=[breite], base=[m.low or m.base], orientation="h", showlegend=False,
+                marker_color="#2F5597" if aktiv else "#C9C9C9",
+                hovertemplate=(f"<b>{m.name}</b><br>Low {geld(m.low, w)}<br>Base {geld(m.base, w)}<br>"
+                               f"High {geld(m.high, w)}<br>Gewicht {pct(m.gewicht, 0)}<extra></extra>")))
+            fig.add_trace(go.Scatter(x=[m.base], y=[m.name], mode="markers", showlegend=False, hoverinfo="skip",
+                                     marker=dict(color="white", size=10, line=dict(color="#1F3864", width=2))))
+        if e.fair_value:
+            fig.add_trace(go.Bar(y=["Gewichteter fairer Wert"], x=[max(e.high - e.low, e.fair_value * 0.004)],
+                                 base=[e.low], orientation="h", marker_color="#00A65A", showlegend=False,
+                                 hovertemplate=f"<b>Gewichteter fairer Wert</b><br>{geld(e.fair_value, w)}<extra></extra>"))
+        fig.add_vline(x=f.kurs, line_dash="dash", line_color="#C00000",
+                      annotation_text=f"Kurs {zahl(f.kurs)}", annotation_position="top")
+        if e.kaufgrenze:
+            fig.add_vline(x=e.kaufgrenze, line_dash="dot", line_color="#00A65A",
+                          annotation_text="Kaufgrenze", annotation_position="bottom")
+        fig.update_layout(title="Football Field – fairer Wert je Aktie (grau = nicht gewichtet)",
+                          height=110 + 55 * (len(zeilen) + 1), barmode="overlay",
+                          xaxis_title=f"Wert je Aktie ({w})", yaxis=dict(autorange="reversed"),
+                          margin=dict(l=10, r=10, t=60, b=40))
+        st.plotly_chart(fig)
+
+    tabelle = pd.DataFrame([{
+        "Methode": m.name, "Low": zahl(m.low), "Base": zahl(m.base), "High": zahl(m.high),
+        "Gewicht": pct(m.gewicht, 0), "Begründung": m.grund} for m in e.methoden])
+    st.dataframe(tabelle, hide_index=True)
+    st.info(f"**Unternehmenstyp: {e.typ_name}**" + ("" if typ == typ_erkannt else " (manuell gewählt)") +
+            f" – {e.typ_grund}")
+    st.caption("Lesehilfe: Unterhalb der Kaufgrenze bietet die Aktie nach diesem Modell eine Sicherheitsmarge. "
+               "Ob du kaufst, hältst oder verkaufst, hängt zusätzlich von deinem Depot, deinem Anlagehorizont und "
+               "deiner Einschätzung der Annahmen ab. Keine Anlageberatung.")
+
+
+# ============================================================================
+# Methoden im Detail
+# ============================================================================
+def sens_tabelle(df: pd.DataFrame, spaltenart: str) -> pd.DataFrame:
+    out = df.copy()
+    out.index = [f"r = {pct(i, 2)}" for i in df.index]
+    out.columns = [f"{zahl(c_, 1)}x" if spaltenart.startswith("Exit") else pct(c_, 2) for c_ in df.columns]
+    return out.map(lambda v: zahl(v))
+
+
+with tab_det:
+    if e.projektion is not None:
+        st.subheader("Fünfjahresplanung (Mio. " + f.fin_waehrung + ")")
+        pj = e.projektion.drop(columns=["Richtwert Nettokredit"]).T
+        pj.columns = labels
+        st.dataframe(pj.map(lambda v: zahl(v, 0)))
+    for m in e.methoden:
+        with st.expander(f"{m.name} – Base {geld(m.base, w)} · Gewicht {pct(m.gewicht, 0)}", expanded=False):
+            st.markdown(m.grund or "–")
+            d = m.details
+            if m.key in ("fcff", "fcfe", "ddm", "rim") and d is not None:
+                c = st.columns(4)
+                einheit = f"Mio. {f.fin_waehrung}" if m.key != "ddm" else f"{f.fin_waehrung} je Aktie"
+                if d.unternehmenswert is not None:
+                    c[0].metric(f"Unternehmenswert ({einheit})", zahl(d.unternehmenswert, 0))
+                c[1].metric(f"Eigenkapitalwert ({einheit})", zahl(d.eigenkapitalwert, 0 if m.key != "ddm" else 2))
+                c[2].metric("Anteil Endwert", pct(d.anteil_endwert, 0))
+                if d.implizites_exit_multiple:
+                    c[3].metric("Implizites Exit-Multiple (EV/EBITDA)", f"{zahl(d.implizites_exit_multiple, 1)}x")
+            if m.key == "multiples" and d is not None:
+                mt = d["tabelle"].copy()
+                for col in ["25 %", "Median", "75 %"]:
+                    mt[col] = mt[col].map(lambda v: "–" if v is None or pd.isna(v) else f"{zahl(v, 1)}x")
+                for col in ["Low", "Base", "High"]:
+                    mt[col] = mt[col].map(lambda v: zahl(v))
+                st.dataframe(mt, hide_index=True)
+            if m.sens is not None:
+                st.markdown(f"**Sensitivität (Wert je Aktie in {w})** – Zeilen: Kapitalkosten, Spalten: {m.sens_spalten}")
+                st.dataframe(sens_tabelle(m.sens, m.sens_spalten))
+
+# ============================================================================
+# Reverse DCF
+# ============================================================================
+with tab_rev:
+    r = e.reverse
+    st.subheader("Was preist der aktuelle Kurs ein?")
+    c = st.columns(4)
+    c[0].metric("Implizites FCFE-Wachstum p. a.", pct(r.get("implizites_wachstum")),
+                help=f"Über {ann.reverse_jahre} Jahre, danach {pct(ann.g)} ewig – bei ke {pct(kk.ke, 2)}.")
+    c[1].metric("Erwartete Rendite zum heutigen Kurs", pct(r.get("implizite_rendite")),
+                help=f"FCFE-Rendite + ewiges Wachstum von {pct(ann.g)}.")
+    c[2].metric("FCFE-Rendite", pct(r.get("fcfe_rendite"), 2))
+    c[3].metric("Implizites ewiges Wachstum (ab sofort)", pct(r.get("implizites_ewiges_wachstum")))
+    if r.get("hinweis"):
+        st.warning(r["hinweis"])
+    st.markdown(
+        f"- **Implizites Wachstum:** So stark muss der normalisierte FCFE ({zahl(r.get('fcfe'), 0)} Mio. "
+        f"{f.fin_waehrung}) jedes Jahr wachsen, damit der heutige Kurs bei deinen Eigenkapitalkosten von "
+        f"{pct(kk.ke, 2)} fair ist.\n"
+        f"- Vergleiche das mit dem historischen Umsatzwachstum ({pct(f.umsatz_cagr)} p. a.)"
+        + (f" und dem Analystenkonsens ({pct(f.analyst_wachstum[0])})" if f.analyst_wachstum else "") + ".\n"
+        f"- **Erwartete Rendite:** Liegt sie unter deinen Eigenkapitalkosten, ist die Aktie eher teuer.")
+    fcfe_r = r.get("fcfe")
+    if fcfe_r and fcfe_r > 0 and kk.ke > ann.g:
+        gs = np.arange(-0.05, 0.401, 0.01)
+        werte = [_zweistufig(fcfe_r, gg, kk.ke, ann.g, ann.reverse_jahre) / f.aktien * f.fx for gg in gs]
+        fig = go.Figure(go.Scatter(x=gs * 100, y=werte, mode="lines", line=dict(color="#2F5597", width=3),
+                                   hovertemplate="Wachstum %{x:.0f} %<br>Wert %{y:,.2f}<extra></extra>"))
+        fig.add_hline(y=f.kurs, line_dash="dash", line_color="#C00000", annotation_text=f"Kurs {zahl(f.kurs)}")
+        fig.update_layout(title="Wert je Aktie in Abhängigkeit vom FCFE-Wachstum (Phase 1)",
+                          xaxis_title="FCFE-Wachstum p. a. in %", yaxis_title=f"Wert je Aktie ({w})", height=420,
+                          margin=dict(l=10, r=10, t=60, b=40))
+        st.plotly_chart(fig)
+
+# ============================================================================
+# Daten
+# ============================================================================
+with tab_dat:
+    st.subheader("Geladene Basisdaten")
+    st.caption(f"Basis: {f.basis} · Stichtag Bilanz: {f.stichtag} · Beträge in Mio. {f.fin_waehrung} · "
+               f"Quelle: Yahoo Finance (finance.yahoo.com/quote/{f.ticker})")
+    for h in f.hinweise:
+        st.warning(h)
+    if f.fehlend:
+        st.error("Fehlende Werte: " + ", ".join(f.fehlend))
+    daten = [
+        ("Kurs", f.kurs, f"{w} je Aktie", "Markt"), ("Aktienanzahl", f.aktien, "Mio. Stück", "Markt / GuV"),
+        ("Marktkapitalisierung", f.marktkap, "Mio.", "berechnet"),
+        ("Umsatz", f.umsatz, "Mio.", "GuV"), ("EBIT", f.ebit, "Mio.", "GuV"),
+        ("Abschreibungen", f.abschreibungen, "Mio.", "Kapitalflussrechnung"), ("EBITDA", f.ebitda, "Mio.", "berechnet"),
+        ("Finanzergebnis netto (Aufwand +)", f.zins_netto, "Mio.", "GuV (EBIT − EBT)"),
+        ("Ergebnis vor Steuern", f.ebt, "Mio.", "GuV"), ("Ertragsteuern", f.steuern, "Mio.", "GuV"),
+        ("Nettoergebnis (Aktionäre)", f.nettoergebnis, "Mio.", "GuV"),
+        ("Finanzschulden inkl. Leasing", f.finanzschulden, "Mio.", "Bilanz"),
+        ("Pensionsrückstellungen", f.pensionen, "Mio.", "Bilanz"),
+        ("Zahlungsmittel & kurzfr. Wertpapiere", f.cash, "Mio.", "Bilanz"),
+        ("Beteiligungen & langfr. Finanzanlagen", f.beteiligungen, "Mio.", "Bilanz"),
+        ("Minderheitsanteile", f.minderheiten, "Mio.", "Bilanz"),
+        ("Eigenkapital (Aktionäre)", f.eigenkapital, "Mio.", "Bilanz"),
+        ("Net Working Capital", f.nwc, "Mio.", "Bilanz"),
+        ("Brücke EV → Eigenkapital", f.bruecke, "Mio.", "berechnet"),
+        ("Operativer Cashflow", f.cfo, "Mio.", "Kapitalflussrechnung"),
+        ("Capex", f.capex, "Mio.", "Kapitalflussrechnung"),
+        ("Aktienbasierte Vergütung", f.sbc, "Mio.", "Kapitalflussrechnung"),
+        ("Nettokreditaufnahme", f.nettokredit, "Mio.", "Kapitalflussrechnung"),
+        ("Aktienrückkäufe", f.rueckkaeufe, "Mio.", "Kapitalflussrechnung"),
+        ("Dividenden gezahlt", f.dividenden, "Mio.", "Kapitalflussrechnung"),
+        ("FCFE (ausgewiesen)", f.fcfe, "Mio.", "berechnet"),
+        ("FCFE (normalisiert)", f.fcfe_normalisiert, "Mio.", "berechnet"),
+        ("Beta", f.beta, "", "Markt"),
+    ]
+    st.dataframe(pd.DataFrame([{"Position": a, "Wert": zahl(b, 2 if c_ in ("", f"{w} je Aktie") else 0),
+                                "Einheit": c_, "Quelle": d} for a, b, c_, d in daten]), hide_index=True)
+    if f.hist_jahre:
+        st.subheader("Historie (Geschäftsjahre)")
+        hist = pd.DataFrame({
+            "Umsatz (Mio.)": [zahl(x, 0) for x in f.hist_umsatz],
+            "EBITDA-Marge": [pct(x) for x in f.hist_ebitda_marge],
+            "Abschreibungen": [pct(x) for x in f.hist_abschreibung_quote],
+            "Capex": [pct(x) for x in f.hist_capex_quote],
+            "Steuerquote": [pct(x) for x in f.hist_steuerquote],
+        }, index=f.hist_jahre).T
+        st.dataframe(hist)

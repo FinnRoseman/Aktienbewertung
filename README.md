@@ -7,6 +7,7 @@ ohne Kontrollprämie und ohne Synergien. Die Logik entspricht dem Excel-Modell �
 
 1. **Daten laden** – Kurs, GuV, Bilanz, Kapitalflussrechnung, Beta und Analystenkonsens über Yahoo Finance (`yfinance`).
    Wenn verfügbar, werden die letzten zwölf Monate (LTM) verwendet, sonst das letzte Geschäftsjahr.
+   Die Bilanz stammt vom letzten Quartalsstichtag. Geladene Daten werden 15 Minuten zwischengespeichert.
 2. **Unternehmenstyp erkennen** und die passenden Methoden gewichten:
 
    | Typ | FCFF | FCFE | DDM | Multiples | Residual Income |
@@ -80,6 +81,7 @@ bewertung/auswahl.py    Unternehmenstyp, Gewichte, Standardannahmen, Kapitalkost
 bewertung/modelle.py    Bewertungsmethoden (DCF, DDM, Residual Income, Multiples, Reverse DCF)
 bewertung/peers.py      Peer-Vorschläge und Peer-Multiples
 bewertung/analyse.py    Gesamtbewertung und Urteil
+bewertung/design.py     Farben, Schrift, CSS und HTML-Bausteine der Oberfläche
 tests/                  Tests mit Offline-Daten
 ```
 

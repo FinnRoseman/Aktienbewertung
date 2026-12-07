@@ -102,6 +102,14 @@ def streamlit_attrappe(state: SessionState, absenden: bool):
     st.number_input = number_input
     st.text_input = lambda label, value="", key=None, **k: widget(key, value)
     st.checkbox = lambda label, value=False, key=None, **k: widget(key, value)
+    st.toggle = lambda label, value=False, key=None, **k: widget(key, value)
+
+    def pills(label, options, key=None, format_func=str, **k):
+        [format_func(o) for o in options]
+        return widget(key, None)
+
+    st.pills = pills
+    st.container = lambda **k: Behaelter(st)
     st.radio = lambda label, options, key=None, **k: widget(key, options[0])
     st.data_editor = lambda data, key=None, **k: widget(key, data.copy())
     st.button = lambda label, **k: False
@@ -122,8 +130,9 @@ def streamlit_attrappe(state: SessionState, absenden: bool):
 def plotly_attrappe():
     """Minimale plotly-Attrappe mit Prüfung der verwendeten Parameter (nur falls plotly fehlt)."""
     erlaubt = {
-        "Bar": {"x", "y", "base", "orientation", "showlegend", "marker_color", "hovertemplate", "name"},
-        "Scatter": {"x", "y", "mode", "showlegend", "hoverinfo", "marker", "line", "hovertemplate", "name"},
+        "Bar": {"x", "y", "base", "orientation", "showlegend", "marker", "hovertemplate", "name", "width"},
+        "Scatter": {"x", "y", "mode", "showlegend", "hoverinfo", "marker", "line", "hovertemplate", "name",
+                    "text", "textposition", "textfont", "cliponaxis"},
     }
 
     def spur(typ):
@@ -132,6 +141,9 @@ def plotly_attrappe():
             assert not unbekannt, f"{typ}: unbekannte Parameter {unbekannt}"
             return (typ, k)
         return fn
+
+    LINIE = {"line_dash", "line_color", "line_width", "annotation_text", "annotation_position",
+             "annotation_font_color"}
 
     class Figure:
         def __init__(self, data=None):
@@ -142,10 +154,10 @@ def plotly_attrappe():
             self.spuren.append(t)
 
         def add_vline(self, x, **k):
-            assert set(k) <= {"line_dash", "line_color", "annotation_text", "annotation_position"}
+            assert set(k) <= LINIE, set(k) - LINIE
 
         def add_hline(self, y, **k):
-            assert set(k) <= {"line_dash", "line_color", "annotation_text", "annotation_position"}
+            assert set(k) <= LINIE, set(k) - LINIE
 
         def update_layout(self, **k):
             self.layout.update(k)
@@ -189,18 +201,45 @@ def _namen(st):
 def test_startseite_ohne_ticker(umgebung):
     st = umgebung(SessionState(), absenden=False)
     assert "firma" not in st.session_state
-    assert "title" in _namen(st)
+    assert any("ab-start" in str(a[1][0]) for a in st.aufrufe if a[0] == "markdown")
+
+
+def test_neuer_ticker_beim_ersten_absenden(umgebung):
+    """Ein zweiter Ticker muss beim ersten Absenden geladen werden (Feld mit festem Schlüssel)."""
+    state = SessionState(ticker_feld="AAPL")
+    umgebung(state, absenden=True)
+    assert state["firma"].ticker == "AAPL"
+    state["ticker_feld"] = "phrm"
+    umgebung(state, absenden=True)
+    assert state["firma"].ticker == "PHRM"
+
+
+def test_beispiel_auswahl_startet_bewertung(umgebung):
+    state = SessionState(bsp="AAPL", auto_los=True, ticker_feld="AAPL")
+    umgebung(state, absenden=False)
+    assert state["firma"].ticker == "AAPL"
+    assert "auto_los" not in state
+
+
+def test_fehler_behaelt_alte_firma(umgebung):
+    state = SessionState(ticker_feld="AAPL")
+    umgebung(state, absenden=True)
+    state["ticker_feld"] = "GIBTESNICHT"
+    st = umgebung(state, absenden=True)
+    assert state["firma"].ticker == "AAPL"
+    assert any(a[0] == "error" for a in st.aufrufe)
 
 
 @pytest.mark.parametrize("ticker", ["AAPL", "TESTBANK.DE", "PHRM"])
 def test_bewertung_laeuft_durch(umgebung, ticker):
-    state = SessionState(ticker=ticker)
+    state = SessionState(ticker_feld=ticker)
     st = umgebung(state, absenden=True)
     assert state["firma"].ticker == ticker
     namen = _namen(st)
     assert "plotly_chart" in namen and "metric" in namen
-    urteil = [a for a in st.aufrufe if a[0] in ("success", "warning", "error")]
+    urteil = [a for a in st.aufrufe if a[0] == "markdown" and "ab-urteil" in str(a[1][0])]
     assert urteil, "Kein Bewertungsurteil angezeigt"
+    assert any("Methodenmix" in str(a[1][0]) for a in st.aufrufe if a[0] == "markdown")
     # zweiter Durchlauf mit geänderten Annahmen (wie nach einer Eingabe im Browser)
     state["a_endwert"] = "Exit-Multiple"
     state["a_mos"] = 0.3 * 100
@@ -209,7 +248,7 @@ def test_bewertung_laeuft_durch(umgebung, ticker):
 
 
 def test_leere_peers(umgebung):
-    state = SessionState(ticker="AAPL")
+    state = SessionState(ticker_feld="AAPL")
     umgebung(state, absenden=True)
     state["peer_text"] = ""
     st = umgebung(state, absenden=False)

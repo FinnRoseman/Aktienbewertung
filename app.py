@@ -340,9 +340,7 @@ def football_field(e, kurs: float):
     fig.add_vline(x=kurs, line_color=FARBEN["ink"], line_width=2, annotation_text=f"Kurs {zahl(kurs)}",
                   annotation_position="top", annotation_font_color=FARBEN["ink"])
     if e.kaufgrenze:
-        fig.add_vline(x=e.kaufgrenze, line_dash="dot", line_color=FARBEN["gruen"], line_width=2,
-                      annotation_text=f"Kaufgrenze {zahl(e.kaufgrenze)}", annotation_position="bottom",
-                      annotation_font_color=FARBEN["gruen"])
+        fig.add_vline(x=e.kaufgrenze, line_dash="dot", line_color=FARBEN["gruen"], line_width=2)
     d.stil(fig, 120 + 52 * len(namen), x_titel=f"Wert je Aktie in {w}")
     fig.update_layout(barmode="overlay", yaxis=dict(autorange="reversed", categoryorder="array", categoryarray=namen,
                                                     gridcolor="rgba(0,0,0,0)"),
@@ -355,7 +353,8 @@ with tab_beg:
     html(d.liste_html(e.begruendung))
     st.subheader("Football Field")
     st.caption("Jeder Balken zeigt die Spanne einer Methode aus der Sensitivitätsanalyse, der Kreis ihren Basiswert. "
-               "Graue Methoden zählen für diesen Unternehmenstyp nicht.")
+               "Graue Methoden zählen nicht. Die dunkle Linie ist der Kurs, die grün gepunktete Linie die Kaufgrenze "
+               f"({geld(e.kaufgrenze, w)}).")
     fig = football_field(e, f.kurs)
     if fig is not None:
         diagramm(fig)

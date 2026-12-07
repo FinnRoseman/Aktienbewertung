@@ -46,7 +46,12 @@ def diagramm(fig) -> None:
 # ============================================================================
 @st.cache_data(ttl=900, show_spinner=False)
 def firma_laden(ticker: str, ltm: bool):
+    """Lädt die Firmendaten; Ergebnisse ohne Stammdaten werden direkt wieder aus dem Speicher entfernt."""
     return lade_firma(ticker, ltm)
+
+
+def ohne_stammdaten(firma) -> bool:
+    return bool(getattr(firma, "unvollstaendig", False)) or (firma.name == firma.ticker and not firma.sektor)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -98,7 +103,7 @@ if los and eingabe.strip():
         alt = st.session_state.get("firma")
         st.error(f"Daten für „{t}“ konnten nicht geladen werden: {text}"
                  + (f" Angezeigt wird weiter {alt.name}." if alt is not None else ""))
-    if firma is not None and firma.unvollstaendig:
+    if firma is not None and ohne_stammdaten(firma):
         firma_laden.clear()  # unvollständige Daten nicht zwischenspeichern, damit „Bewerten“ neu lädt
     if firma is not None:
         zuruecksetzen()
@@ -288,7 +293,7 @@ e = bewerte(f, ann, kk, typ, peers_ok, gewichte=gewichte, multiple_gewichte=mult
 # Kopf: Urteil, Kennzahlen, Skala, Methodenmix und Reverse DCF auf einen Blick
 # ============================================================================
 with kopf:
-    if f.unvollstaendig:
+    if ohne_stammdaten(f):
         st.warning("Yahoo Finance hat gerade keine Stammdaten geliefert (Name, Branche, Beta, Analystenschätzungen). "
                    "Kurs und Abschlüsse sind geladen, der Unternehmenstyp ist aber nur geraten. "
                    "Klick in ein, zwei Minuten noch einmal auf „Bewerten“.")
